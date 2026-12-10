@@ -23,15 +23,19 @@ exit /b
 
 # ---------------- CONFIG ----------------
 $AdapterName = ''                        # '' = auto-detect the adapter that carries the default route; or 'Ethernet' / 'Wi-Fi'
-$Rounds      = 4                         # probes per server
-$TimeoutMs   = 1000                      # per-probe timeout
-$Threads     = 128                       # servers probed at the same time (one thread each)
-$ConnPort    = 443                       # CONN ms = TCP connect time to this port on the address the DNS server returned
-$ConnTimeoutMs = 1500                    # TCP connect timeout
-$RecheckPasses    = 1                    # extra passes that re-test servers that answered nothing (0 = off)
+$Threads     = 64                        # servers tested at the same time (one thread each)
+$PingCount   = 4                         # pings per server; PING ms = average of the replies, LOSS = % of pings without a reply
+$PingProbeMs = 1200                      # timeout of the first ping; when it is not answered the other pings are skipped
+$PingTimeoutMs = 800                     # timeout of the other pings
+$DnsTimeoutMs  = 1200                    # time a server gets to answer the test lookup (DNS ms = best of 2 lookups)
+$ConnPort    = 443                       # CONN ms = time of ONE TCP connect to this port on the address the DNS server returned (a server is listed only if this connect worked)
+$ConnTimeoutMs = 1500                    # connect timeout
+$RejectJunkAddr = $true                  # ignore DNS answers like 0.0.0.0 / 127.x / 10.x / 192.168.x (blocked or hijacked replies)
+$RecheckPasses    = 1                    # extra passes that re-test servers that have no CONN ms (0 = off)
 $RecheckThreads   = 32                   # recheck runs gentler: fewer servers at the same time
-$RecheckTimeoutMs = 1500                 # recheck uses a longer per-probe timeout
+$RecheckTimeoutMs = 2500                 # recheck waits this long for the DNS answer and for the connect
 $ProbeName   = 'glz-ap-1.ap.a.pvp.net'   # endpoint each DNS server resolves; CONN ms = TCP connect to the address it returns
+$PickWindow  = 10                        # the "pick from list" page shows this many servers before and after the current DNS
 # ----------------------------------------
 
 $Host.UI.RawUI.WindowTitle = 'IP Ping Statistics and DNS Manager'
@@ -121,10 +125,11 @@ function Read-IpList([string]$Path) {
 }
 
 # ---------------- probing ----------------
-# One job per server, each in its own thread. Every ping, DNS lookup and TCP connect is timed by a
-# blocking call, so the number is taken the moment the answer arrives (no batching delay in the times).
+# Same method as the failover .bat: one job per server does the ping, the DNS lookups and the TCP connect, all in
+# one thread. A bounded runspace pool runs the jobs and only a small window of jobs exists at once. DNS ms and CONN ms
+# are tested whether or not the server answers ping.
 $Worker = {
-    param([string]$Ip, [int]$Rounds, [int]$TimeoutMs, [string]$QName, [int]$Port, [int]$ConnLimitMs)
+    param([string]$Ip, [int]$Count, [int]$TimeoutMs, [int]$ProbeMs, [string]$Endpoint, [int]$TcpPort, [int]$TcpMs, [int]$DnsLimitMs, [bool]$Strict)
 
     function Skip-Name([byte[]]$d, [int]$p) {
         while ($p -lt $d.Length) {
@@ -136,8 +141,28 @@ $Worker = {
         return $p
     }
 
-    # One A lookup sent straight to $Server on UDP port 53. Returns @{Ms; Addr} or $null.
-    function Query-A([string]$Server, [string]$Name, [int]$LimitMs) {
+    # False for addresses that cannot be a real public host: 0.x, 10.x, 127.x, 169.254.x, 172.16-31.x, 192.168.x,
+    # 100.64-127.x, test / benchmark ranges, multicast and reserved. A DNS server that answers with one of these is
+    # blocking or hijacking the name, and connecting to it would give a fake (near zero) CONN ms.
+    function Test-PublicV4([byte[]]$b) {
+        $o1 = [int]$b[0]
+        $o2 = [int]$b[1]
+        $o3 = [int]$b[2]
+        if ($o1 -eq 0 -or $o1 -eq 10 -or $o1 -eq 127 -or $o1 -ge 224) { return $false }
+        if ($o1 -eq 100 -and $o2 -ge 64 -and $o2 -le 127) { return $false }
+        if ($o1 -eq 169 -and $o2 -eq 254) { return $false }
+        if ($o1 -eq 172 -and $o2 -ge 16 -and $o2 -le 31) { return $false }
+        if ($o1 -eq 192 -and $o2 -eq 168) { return $false }
+        if ($o1 -eq 192 -and $o2 -eq 0 -and ($o3 -eq 0 -or $o3 -eq 2)) { return $false }
+        if ($o1 -eq 198 -and ($o2 -eq 18 -or $o2 -eq 19)) { return $false }
+        if ($o1 -eq 198 -and $o2 -eq 51 -and $o3 -eq 100) { return $false }
+        if ($o1 -eq 203 -and $o2 -eq 0 -and $o3 -eq 113) { return $false }
+        return $true
+    }
+
+    # One A lookup sent straight to $Server on UDP port 53. Returns @{Ms; Addr} (the first usable A record of the
+    # answer) or $null.
+    function Query-A([string]$Server, [string]$Name, [int]$LimitMs, [bool]$Strict) {
         $udp = $null
         try {
             $rid = Get-Random -Minimum 1 -Maximum 65535
@@ -171,17 +196,23 @@ $Worker = {
             $an = ($r[6] * 256) + $r[7]
             $p = 12
             for ($i = 0; $i -lt $qd; $i++) { $p = Skip-Name $r $p; $p += 4 }
+            # first usable A record of the answer (a CNAME chain in front of it is skipped)
             for ($i = 0; $i -lt $an; $i++) {
                 $p = Skip-Name $r $p
-                $type = ($r[$p] * 256) + $r[$p + 1]
+                if (($p + 10) -gt $r.Length) { break }
+                $type  = ($r[$p] * 256) + $r[$p + 1]
                 $rdlen = ($r[$p + 8] * 256) + $r[$p + 9]
                 $p += 10
+                if (($p + $rdlen) -gt $r.Length) { break }
                 if ($type -eq 1 -and $rdlen -eq 4) {
-                    $text = '{0}.{1}.{2}.{3}' -f $r[$p], $r[$p + 1], $r[$p + 2], $r[$p + 3]
-                    return @{ Ms = $sw.Elapsed.TotalMilliseconds; Addr = $text }
+                    $ab = [byte[]]($r[$p], $r[$p + 1], $r[$p + 2], $r[$p + 3])
+                    if ((-not $Strict) -or (Test-PublicV4 $ab)) {
+                        return @{ Ms = $sw.Elapsed.TotalMilliseconds; Addr = ('{0}.{1}.{2}.{3}' -f $ab[0], $ab[1], $ab[2], $ab[3]) }
+                    }
                 }
                 $p += $rdlen
             }
+            # nothing usable in the answer counts as no answer
             return $null
         } catch {
             return $null
@@ -190,117 +221,147 @@ $Worker = {
         }
     }
 
-    $dns  = New-Object 'System.Collections.Generic.List[double]'
-    $icmp = New-Object 'System.Collections.Generic.List[double]'
-    $addr = $null
-    for ($round = 0; $round -lt $Rounds; $round++) {
-        # ping runs in the background while the DNS lookup is timed
+    # PING ms: up to $Count pings, one after the other. The first ping is a quick probe (longer timeout); when it is
+    # not answered the other pings are skipped. PING ms = average of the replies, LOSS = % of pings without a reply.
+    $sent = 0
+    $received = 0
+    $total = 0.0
+    for ($i = 0; $i -lt $Count; $i++) {
+        $limit = $TimeoutMs
+        if ($i -eq 0) { $limit = $ProbeMs }
+
+        $reply = $null
         $pinger = New-Object System.Net.NetworkInformation.Ping
-        $pt = $null
-        try { $pt = $pinger.SendPingAsync($Ip, $TimeoutMs) } catch { $pt = $null }
-
-        $res = Query-A $Ip $QName $TimeoutMs
-        # one lost packet or one slow first lookup must not drop a working server: retry once with more time
-        if ($null -eq $res -and $round -eq 0) { $res = Query-A $Ip $QName ($TimeoutMs * 2) }
-        if ($null -ne $res) { $dns.Add([double]$res.Ms); $addr = $res.Addr }
-
         try {
-            if ($null -ne $pt -and $pt.Wait($TimeoutMs + 1000)) {
-                $reply = $pt.Result
-                if ($null -ne $reply -and $reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) { $icmp.Add([double]$reply.RoundtripTime) }
-            }
-        } catch { } finally { try { $pinger.Dispose() } catch { } }
+            $reply = $pinger.Send($Ip, $limit)
+        } catch {
+            $reply = $null
+        } finally {
+            $pinger.Dispose()
+        }
 
-        # nothing came back in the first two rounds: this server is down, do not spend more time on it
-        if ($round -ge 1 -and $icmp.Count -eq 0 -and $dns.Count -eq 0) { break }
-    }
-
-    # CONN ms: TCP connect to the address this DNS server returned for the test name
-    $connOut = $null
-    if ($null -ne $addr -and $Port -gt 0) {
-        # two tries, so a single dropped SYN does not leave a working server without a CONN ms
-        for ($try = 0; $try -lt 2 -and $null -eq $connOut; $try++) {
-            $client = New-Object System.Net.Sockets.TcpClient
-            try {
-                $watch = [System.Diagnostics.Stopwatch]::StartNew()
-                $iar = $client.BeginConnect($addr, $Port, $null, $null)
-                if ($iar.AsyncWaitHandle.WaitOne($ConnLimitMs) -and $client.Connected) {
-                    $client.EndConnect($iar)
-                    $watch.Stop()
-                    $connOut = [int][Math]::Round($watch.Elapsed.TotalMilliseconds)
-                }
-            } catch { } finally { $client.Close() }
+        $sent++
+        if ($null -ne $reply -and $reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+            $received++
+            $total += [double]$reply.RoundtripTime
+        } elseif ($i -eq 0) {
+            break
         }
     }
 
+    # DNS ms: best of 2 lookups (the first one can be a cold, recursive lookup). A failed first lookup ends the
+    # test for this server. CONN ms: ONE TCP connect to the address the lookup returned.
     $dnsOut = $null
-    if ($dns.Count) { $dnsOut = [int][Math]::Round(($dns | Measure-Object -Average).Average) }
+    $connOut = $null
+    $addrOut = $null
+    $best = $null
+    for ($k = 0; $k -lt 2; $k++) {
+        $res = Query-A $Ip $Endpoint $DnsLimitMs $Strict
+        if ($null -eq $res) { break }
+        $addrOut = $res.Addr
+        if ($null -eq $best -or $res.Ms -lt $best) { $best = $res.Ms }
+    }
+    if ($null -ne $best) { $dnsOut = [int][Math]::Round($best) }
+    if ($null -ne $addrOut -and $TcpPort -gt 0) {
+        $client = New-Object System.Net.Sockets.TcpClient
+        try {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $iar = $client.BeginConnect($addrOut, $TcpPort, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne($TcpMs) -and $client.Connected) {
+                $client.EndConnect($iar)
+                $watch.Stop()
+                $connOut = [int][Math]::Round($watch.Elapsed.TotalMilliseconds)
+            }
+        } catch { } finally { $client.Close() }
+    }
+
     $icmpOut = $null
-    if ($icmp.Count) { $icmpOut = [int][Math]::Round(($icmp | Measure-Object -Average).Average) }
+    if ($received -gt 0) { $icmpOut = [int][Math]::Round($total / $received) }
+    $loss = 100
+    if ($sent -gt 0) { $loss = [int][Math]::Round((($sent - $received) * 100.0) / $sent) }
     [pscustomobject]@{
         Ip      = $Ip
-        DnsAvg  = $dnsOut
+        DnsMs   = $dnsOut
         IcmpAvg = $icmpOut
-        Conn    = $connOut
-        Loss    = [int][Math]::Round(100.0 * ($Rounds - $dns.Count) / $Rounds)
+        ConnMs  = $connOut
+        Addr    = $addrOut
+        Loss    = $loss
     }
 }
 
+# Runs $ScriptText once per entry of $ArgSets (each entry = the positional arguments of one job) on a pool of
+# $ThreadCount runspaces. Returns an array with one result per job, in the same order ($null if a job failed).
+# Jobs are queued ahead (twice the thread count) so the pool never waits. $Line is the progress text ({0} of {1}).
+function Invoke-Pool([string]$ScriptText, $ArgSets, [int]$ThreadCount, [string]$Line) {
+    $total   = $ArgSets.Count
+    $results = New-Object 'object[]' $total
+    if ($total -gt 0) {
+        $nThreads = [Math]::Max(1, [Math]::Min($ThreadCount, $total))
+        $pool = [runspacefactory]::CreateRunspacePool(1, $nThreads)
+        $pool.Open()
+        try {
+            $window    = $nThreads * 2
+            $jobs      = New-Object 'object[]' $total
+            $submitted = 0
+            for ($done = 0; $done -lt $total; $done++) {
+                while ($submitted -lt $total -and ($submitted - $done) -lt $window) {
+                    $shell = [powershell]::Create()
+                    $shell.RunspacePool = $pool
+                    [void]$shell.AddScript($ScriptText)
+                    foreach ($arg in $ArgSets[$submitted]) { [void]$shell.AddArgument($arg) }
+                    $jobs[$submitted] = [pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke() }
+                    $submitted++
+                }
+                $job = $jobs[$done]
+                $jobs[$done] = $null
+                try {
+                    $o = @($job.Shell.EndInvoke($job.Handle))
+                    if ($o.Count -gt 0) { $results[$done] = $o[$o.Count - 1] }
+                } catch { }
+                try { $job.Shell.Dispose() } catch { }
+                if ((($done + 1) % 10) -eq 0 -or ($done + 1) -eq $total) {
+                    Write-Host -NoNewline ("`r" + ($Line -f ($done + 1), $total))
+                }
+            }
+        } finally {
+            try { $pool.Close(); $pool.Dispose() } catch { }
+        }
+        Write-Host ''
+    }
+    return ,$results
+}
+
+# Tests a list of servers. Returns one row per server, in list order. $LimitMs (rechecks) = how long a server gets
+# to answer the DNS lookup and to accept the connect, instead of the normal timeouts.
 function Measure-Servers([string[]]$Ips, [int]$ThreadCount = 0, [int]$LimitMs = 0, [string]$Label = 'Tested') {
     if ($ThreadCount -le 0) { $ThreadCount = $Threads }
-    if ($LimitMs -le 0) { $LimitMs = $TimeoutMs }
-    $total    = $Ips.Count
-    $nThreads = [Math]::Max(1, [Math]::Min($ThreadCount, $total))
-    $script1  = $Worker.ToString()
-    $pool = [runspacefactory]::CreateRunspacePool(1, $nThreads)
-    $pool.Open()
-    $out = New-Object 'System.Collections.Generic.List[object]'
-    try {
-        # Jobs are queued ahead (twice the thread count) so the pool never waits; results stay in list order.
-        $window    = $nThreads * 2
-        $jobs      = New-Object 'object[]' $total
-        $submitted = 0
-        for ($done = 0; $done -lt $total; $done++) {
-            while ($submitted -lt $total -and ($submitted - $done) -lt $window) {
-                $shell = [powershell]::Create()
-                $shell.RunspacePool = $pool
-                [void]$shell.AddScript($script1)
-                [void]$shell.AddArgument($Ips[$submitted])
-                [void]$shell.AddArgument($Rounds)
-                [void]$shell.AddArgument($LimitMs)
-                [void]$shell.AddArgument($ProbeName)
-                [void]$shell.AddArgument($ConnPort)
-                [void]$shell.AddArgument($ConnTimeoutMs)
-                $jobs[$submitted] = [pscustomobject]@{ Ip = $Ips[$submitted]; Shell = $shell; Handle = $shell.BeginInvoke() }
-                $submitted++
-            }
-            $job = $jobs[$done]
-            $jobs[$done] = $null
-            $res = $null
-            try {
-                $o = @($job.Shell.EndInvoke($job.Handle))
-                if ($o.Count -gt 0) { $res = $o[$o.Count - 1] }
-            } catch { }
-            try { $job.Shell.Dispose() } catch { }
-            if ($null -eq $res) { $res = [pscustomobject]@{ Ip = $job.Ip; DnsAvg = $null; IcmpAvg = $null; Conn = $null; Loss = 100 } }
-            $out.Add([pscustomobject]@{
-                Ip       = $res.Ip
-                DnsAvg   = $res.DnsAvg
-                IcmpAvg  = $res.IcmpAvg
-                ConnAvg  = $res.Conn
-                Loss     = $res.Loss
-                Provider = 'Unavailable'
-                Location = 'Unavailable'
-            })
-            if ((($done + 1) % 10) -eq 0 -or ($done + 1) -eq $total) {
-                Write-Host -NoNewline ("`r  {0} {1} of {2} servers ..." -f $Label, ($done + 1), $total)
-            }
-        }
-    } finally {
-        try { $pool.Close(); $pool.Dispose() } catch { }
+    $dnsMs = $DnsTimeoutMs
+    $tcpMs = $ConnTimeoutMs
+    if ($LimitMs -gt 0) { $dnsMs = $LimitMs; $tcpMs = $LimitMs }
+
+    $text    = $Worker.ToString()
+    $argSets = New-Object System.Collections.ArrayList
+    foreach ($ip in $Ips) {
+        [void]$argSets.Add([object[]]@($ip, $PingCount, $PingTimeoutMs, $PingProbeMs, $ProbeName, $ConnPort, $tcpMs, $dnsMs, [bool]$RejectJunkAddr))
     }
-    Write-Host ''
-    return $out.ToArray()
+    $got = Invoke-Pool $text $argSets $ThreadCount ("  $Label {0} of {1} servers ...")
+
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    for ($i = 0; $i -lt $Ips.Count; $i++) {
+        $res = $got[$i]
+        if ($null -eq $res) { $res = [pscustomobject]@{ Ip = $Ips[$i]; DnsMs = $null; IcmpAvg = $null; ConnMs = $null; Addr = $null; Loss = 100 } }
+        $rows.Add([pscustomobject]@{
+            Ip       = $res.Ip
+            DnsMs    = $res.DnsMs
+            IcmpAvg  = $res.IcmpAvg
+            ConnMs   = $res.ConnMs
+            Addr     = $res.Addr
+            Loss     = $res.Loss
+            Provider = 'Unavailable'
+            Location = 'Unavailable'
+        })
+    }
+    return $rows.ToArray()
 }
 
 # ---------------- provider / location (cached on disk) ----------------
@@ -370,17 +431,18 @@ function Invoke-Tests {
     $script:CurDns = @(Get-CurrentDns)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $stats = @(Measure-Servers $script:Ips)
-    # Completeness: a server that answered nothing may only have been hit by packet loss while many servers were
+    # Completeness: a server with no CONN ms may only have been hit by packet loss while many servers were
     # probed at once. Those are re-tested again, gently (fewer at a time, longer timeout), before the list is built.
     for ($pass = 1; $pass -le $RecheckPasses; $pass++) {
-        $miss = @($stats | Where-Object { $null -eq $_.DnsAvg -and $null -eq $_.IcmpAvg -and $null -eq $_.ConnAvg } | ForEach-Object { $_.Ip })
+        $miss = @($stats | Where-Object { $null -eq $_.ConnMs } | ForEach-Object { $_.Ip })
         if (-not $miss.Count) { break }
-        Write-Host ("  Rechecking {0} server(s) that did not answer (pass {1} of {2}) ..." -f $miss.Count, $pass, $RecheckPasses)
+        Write-Host ("  Rechecking {0} server(s) with no CONN ms (pass {1} of {2}) ..." -f $miss.Count, $pass, $RecheckPasses)
         $again = @{}
         foreach ($x in @(Measure-Servers $miss $RecheckThreads $RecheckTimeoutMs 'Rechecked')) { $again[$x.Ip] = $x }
         $stats = @($stats | ForEach-Object { if ($again.ContainsKey($_.Ip)) { $again[$_.Ip] } else { $_ } })
     }
-    $up = @($stats | Where-Object { $null -ne $_.DnsAvg -or $null -ne $_.IcmpAvg -or $null -ne $_.ConnAvg })
+    # keep a server only if CONN ms answered (DNS ms / PING ms may be empty)
+    $up = @($stats | Where-Object { $null -ne $_.ConnMs })
     if ($up.Count) {
         Write-Host '  Looking up provider / location ...'
         $geo = Get-GeoInfo @($up | ForEach-Object { $_.Ip })
@@ -392,74 +454,172 @@ function Invoke-Tests {
 }
 
 # ---------------- display ----------------
-function Show-Results {
-    $cur = @($script:CurDns)
-    $W = 106
-    $L = New-Object 'System.Collections.Generic.List[string]'
-    $hot = New-Object 'System.Collections.Generic.HashSet[int]'
-    $L.Add('=' * $W)
-    $L.Add('                                  ONLINE DNS SERVER RESULTS')
-    $L.Add('=' * $W)
-    $L.Add(('List   : {0}   ({1} tested, {2} responding, {3}s)' -f (Split-Path -Leaf $script:IpFile), $script:Ips.Count, $script:Results.Count, $script:Elapsed))
-    $L.Add(('Adapter: {0}     Current DNS: {1}' -f $script:Adapter, $(if ($cur.Count) { $cur -join ', ' } else { '(none / automatic)' })))
-    $L.Add('')
-    if (-not $script:Results.Count) {
-        $L.Add('No server answered a ping or a DNS query.')
-    } else {
-        $fmt = '{0,-5}{1,-16}{2,8}{3,8}{4,8}{5,7}  {6,-22} {7}'
-        $hdr = ($fmt -f 'REF', 'IP ADDRESS', 'CONN ms', 'DNS ms', 'PING ms', 'LOSS', 'PROVIDER', 'LOCATION')
-        $n = $script:Results.Count
-        $rowText = New-Object 'System.Collections.Generic.List[string]'
-        $rowCur  = New-Object 'System.Collections.Generic.List[bool]'
-        $ai = -1
-        for ($j = 0; $j -lt $n; $j++) {
-            $r = $script:Results[$j]
-            $isCur = [bool]($cur -contains $r.Ip)
-            if ($isCur -and $ai -lt 0) { $ai = $j }
-            $mark = if ($isCur) { '*' } else { '' }
-            $rowText.Add(($fmt -f ("{0}{1}" -f ($j + 1), $mark), $r.Ip, (Fmt $r.ConnAvg), (Fmt $r.DnsAvg), (Fmt $r.IcmpAvg), ("{0}%" -f $r.Loss), (Fit $r.Provider 22), (Fit $r.Location 30)))
-            $rowCur.Add($isCur)
-        }
+# Column layout shared by the results page and the pick page. The fixed columns take 70; PROVIDER and LOCATION get
+# the rest of the window (so a wider window shows more). The two widths are chosen from the names in the list: when
+# they do not all fit, a column is cut where it hides the fewest names. Every row uses the same widths, so the
+# columns stay aligned and no row wraps.
+function Get-Layout {
+    $cw = 120
+    try { $cw = [Console]::WindowWidth } catch { }
+    # room for PROVIDER + LOCATION: window width minus the fixed columns (70) and the space between the two
+    $avail = [Math]::Max(100, $cw - 1) - 71
 
-        # the complete list, always
-        $L.Add($hdr)
-        $L.Add('-' * $W)
-        for ($j = 0; $j -lt $n; $j++) {
-            if ($rowCur[$j]) { [void]$hot.Add($L.Count) }
-            $L.Add($rowText[$j])
-        }
-
-        # When the list is taller than the window, finish on the active DNS: its rows are repeated at the
-        # very end, so after everything has loaded the screen is sitting on the active DNS (scroll up for the rest).
-        $maxRows = 100000
-        try { $maxRows = [Math]::Max(5, [Console]::WindowHeight - 21) } catch { }
-        if ($n -gt $maxRows -and $ai -ge 0) {
-            $first = [Math]::Max(0, [Math]::Min($ai - [int][Math]::Floor($maxRows / 2), $n - $maxRows))
-            $last  = $first + $maxRows - 1
-            $L.Add('=' * $W)
-            $L.Add(('ACTIVE DNS: REF {0} of {1}   (REF {2}-{3} shown here, the full list is above)' -f ($ai + 1), $n, ($first + 1), ($last + 1)))
-            $L.Add($hdr)
-            $L.Add('-' * $W)
-            for ($j = $first; $j -le $last; $j++) {
-                if ($rowCur[$j]) { [void]$hot.Add($L.Count) }
-                $L.Add($rowText[$j])
-            }
-        }
-        $L.Add('')
-        $L.Add('* = currently set (shown in bright cyan).  CONN ms = TCP connect time to the address that server returned for the test lookup.')
-        $L.Add('DNS ms = answer time for a real DNS query.  PING ms = ICMP echo.  LOSS = % of DNS queries unanswered.')
+    # how many rows have a provider / location of each length; start from the longest name in the list
+    $cntP = @{}
+    $cntL = @{}
+    $pw = 8
+    $lw = 8
+    foreach ($r in $script:Results) {
+        $provLen = ([string]$r.Provider).Length
+        $locLen  = ([string]$r.Location).Length
+        if ($provLen -gt $pw) { $pw = $provLen }
+        if ($locLen -gt $lw) { $lw = $locLen }
+        $cntP[$provLen] = 1 + [int]$cntP[$provLen]
+        $cntL[$locLen]  = 1 + [int]$cntL[$locLen]
     }
-    if ($script:Status) { $L.Add(''); $L.Add($script:Status); $script:Status = '' }
+
+    # too wide for the window: take one character at a time off the column where it cuts the fewest names
+    $minP = 12
+    $minL = 14
+    while (($pw + $lw) -gt $avail -and ($pw -gt $minP -or $lw -gt $minL)) {
+        $cutP = $true
+        if ($pw -le $minP) {
+            $cutP = $false
+        } elseif ($lw -gt $minL) {
+            $costP = [int]$cntP[$pw]
+            $costL = [int]$cntL[$lw]
+            if ($costL -lt $costP) { $cutP = $false }
+            elseif ($costL -eq $costP -and $lw -gt $pw) { $cutP = $false }
+        }
+        if ($cutP) { $pw-- } else { $lw-- }
+    }
+    # a very narrow window: share what is left
+    if (($pw + $lw) -gt $avail) {
+        $pw = [Math]::Max(8, [int][Math]::Floor($avail * 0.4))
+        $lw = [Math]::Max(8, $avail - $pw)
+    }
+
+    $tw  = 70 + $pw + 1 + $lw
+    $W   = [Math]::Min([Math]::Max(100, $cw - 1), [Math]::Max(119, $tw))
+    $fmt = '{0,-5}{1,-16}{2,8}{3,8}{4,8}{5,7}  {6,-15} {7,-' + $pw + '} {8}'
+    [pscustomobject]@{
+        W   = $W
+        Pw  = $pw
+        Lw  = $lw
+        Fmt = $fmt
+        Hdr = ($fmt -f 'REF', 'IP ADDRESS', 'CONN ms', 'DNS ms', 'PING ms', 'LOSS', 'ADDR', 'PROVIDER', 'LOCATION')
+    }
+}
+
+# One table row. $j = index into $script:Results, $isCur = this server is a current DNS (marked with *).
+function Format-Row($Lay, [int]$j, [bool]$isCur) {
+    $r = $script:Results[$j]
+    $mark = ''
+    if ($isCur) { $mark = '*' }
+    $addrText = '-'
+    if ($r.Addr) { $addrText = $r.Addr }
+    return ($Lay.Fmt -f ("{0}{1}" -f ($j + 1), $mark), $r.Ip, (Fmt $r.ConnMs), (Fmt $r.DnsMs), (Fmt $r.IcmpAvg), ("{0}%" -f $r.Loss), $addrText, (Fit $r.Provider $Lay.Pw), (Fit $r.Location $Lay.Lw))
+}
+
+# Draws a page. The console only keeps as many lines as its screen buffer is tall, so the buffer is first made big
+# enough for the whole page (no row at the top gets lost). Lines whose index is in $Hot are written in colour.
+function Write-Page($Lines, $Hot) {
+    try {
+        $raw  = $Host.UI.RawUI
+        $size = $raw.BufferSize
+        $want = [Math]::Min(32766, [Math]::Max($Lines.Count + 25, $raw.WindowSize.Height))
+        if ($size.Height -lt $want) {
+            $size.Height = $want
+            $raw.BufferSize = $size
+        }
+    } catch { }
     Clear-Host
     # plain lines go out in one block (fast); only the active rows are written separately, in colour
     $buf = New-Object 'System.Collections.Generic.List[string]'
-    for ($k = 0; $k -lt $L.Count; $k++) {
-        if ($hot.Contains($k)) {
+    for ($k = 0; $k -lt $Lines.Count; $k++) {
+        if ($Hot.Contains($k)) {
             if ($buf.Count) { Write-Host ($buf -join "`n"); $buf.Clear() }
-            Write-Host $L[$k] -ForegroundColor Cyan
-        } else { $buf.Add($L[$k]) }
+            Write-Host $Lines[$k] -ForegroundColor Cyan
+        } else { $buf.Add($Lines[$k]) }
     }
     if ($buf.Count) { Write-Host ($buf -join "`n") }
+}
+
+# The main page: the COMPLETE list, once. The active DNS is highlighted in its own row, nothing is repeated.
+function Show-Results {
+    $cur = @($script:CurDns)
+    $lay = Get-Layout
+    $W   = $lay.W
+    $L   = New-Object 'System.Collections.Generic.List[string]'
+    $hot = New-Object 'System.Collections.Generic.HashSet[int]'
+    $L.Add('=' * $W)
+    $L.Add((' ' * [Math]::Max(0, [int][Math]::Floor(($W - 25) / 2))) + 'ONLINE DNS SERVER RESULTS')
+    $L.Add('=' * $W)
+    $L.Add(('List   : {0}   ({1} tested, {2} with CONN ms, {3}s)' -f (Split-Path -Leaf $script:IpFile), $script:Ips.Count, $script:Results.Count, $script:Elapsed))
+    $L.Add(('Adapter: {0}     Current DNS: {1}' -f $script:Adapter, $(if ($cur.Count) { $cur -join ', ' } else { '(none / automatic)' })))
+    $L.Add('')
+    if (-not $script:Results.Count) {
+        $L.Add('No server answered a CONN (TCP connect) test.')
+    } else {
+        $L.Add($lay.Hdr)
+        $L.Add('-' * $W)
+        for ($j = 0; $j -lt $script:Results.Count; $j++) {
+            $isCur = [bool]($cur -contains $script:Results[$j].Ip)
+            if ($isCur) { [void]$hot.Add($L.Count) }
+            $L.Add((Format-Row $lay $j $isCur))
+        }
+        $L.Add('')
+        $L.Add('* = currently set (shown in bright cyan).')
+        $L.Add('CONN ms = time of one TCP connect to ADDR, the address that server returned for the test lookup.')
+        $L.Add('DNS ms = best of 2 real DNS lookups.  PING ms = average of the ping replies.  LOSS = % of pings without a reply.')
+    }
+    if ($script:Status) { $L.Add(''); $L.Add($script:Status); $script:Status = '' }
+    Write-Page $L $hot
+}
+
+# The "pick from list" page: only the servers around the current DNS ($PickWindow before and after it), with the
+# current DNS highlighted. REF numbers are the same as on the main page, so any REF can still be typed.
+function Show-PickPage {
+    $cur = @($script:CurDns)
+    $n   = $script:Results.Count
+    $lay = Get-Layout
+    $W   = $lay.W
+    $L   = New-Object 'System.Collections.Generic.List[string]'
+    $hot = New-Object 'System.Collections.Generic.HashSet[int]'
+    $title = 'SET DNS ON THIS ADAPTER - PICK FROM LIST'
+    $L.Add('=' * $W)
+    $L.Add((' ' * [Math]::Max(0, [int][Math]::Floor(($W - $title.Length) / 2))) + $title)
+    $L.Add('=' * $W)
+    $L.Add(('Adapter: {0}     Current DNS: {1}' -f $script:Adapter, $(if ($cur.Count) { $cur -join ', ' } else { '(none / automatic)' })))
+    $L.Add('')
+
+    # first row that is a current DNS = the centre of the window
+    $ai = -1
+    for ($j = 0; $j -lt $n; $j++) {
+        if ($cur -contains $script:Results[$j].Ip) { $ai = $j; break }
+    }
+    if ($ai -ge 0) {
+        $first = [Math]::Max(0, $ai - $PickWindow)
+        $last  = [Math]::Min($n - 1, $ai + $PickWindow)
+        $L.Add(('Showing REF {0}-{1} of {2}: up to {3} servers before and after the current DNS.' -f ($first + 1), ($last + 1), $n, $PickWindow))
+    } else {
+        $first = 0
+        $last  = [Math]::Min($n - 1, 2 * $PickWindow)
+        $L.Add(('The current DNS is not in this list. Showing REF {0}-{1} of {2}.' -f ($first + 1), ($last + 1), $n))
+    }
+    $L.Add($lay.Hdr)
+    $L.Add('-' * $W)
+    if ($first -gt 0) { $L.Add(('  ... {0} more above (REF 1-{0})' -f $first)) }
+    for ($j = $first; $j -le $last; $j++) {
+        $isCur = [bool]($cur -contains $script:Results[$j].Ip)
+        if ($isCur) { [void]$hot.Add($L.Count) }
+        $L.Add((Format-Row $lay $j $isCur))
+    }
+    if ($last -lt ($n - 1)) { $L.Add(('  ... {0} more below (REF {1}-{2})' -f ($n - 1 - $last), ($last + 2), $n)) }
+    $L.Add('')
+    $L.Add('* = currently set (shown in bright cyan).')
+    if ($script:Status) { $L.Add(''); $L.Add($script:Status); $script:Status = '' }
+    Write-Page $L $hot
 }
 
 # ---------------- DNS changes (fast: netsh with validate=no, no read-back, no pauses) ----------------
@@ -505,7 +665,10 @@ function Reset-Dns {
 }
 
 function Get-Best2 {
-    @($script:Results | Where-Object { $null -ne $_.DnsAvg } | Sort-Object @{ Expression = { $_.Loss } }, @{ Expression = { $_.DnsAvg } } | Select-Object -First 2 | ForEach-Object { $_.Ip })
+    # lowest CONN ms first, then lowest DNS ms, then fewest lost pings
+    @($script:Results | Where-Object { $null -ne $_.ConnMs } |
+        Sort-Object @{ Expression = { $_.ConnMs } }, @{ Expression = { if ($null -eq $_.DnsMs) { [int]::MaxValue } else { $_.DnsMs } } }, @{ Expression = { $_.Loss } } |
+        Select-Object -First 2 | ForEach-Object { $_.Ip })
 }
 
 # Enter / Backspace on an empty prompt = step; quick repeated presses are merged into ONE move.
@@ -538,11 +701,12 @@ function Read-Choice([string]$Prompt) {
     }
 }
 
+# The "pick from list" page: same controls as ever, but the list shows only the servers around the current DNS.
 function Invoke-SetDns {
     $n = $script:Results.Count
     if ($n -eq 0) { $script:Status = 'No responding servers to choose from.'; return }
     while ($true) {
-        Show-Results
+        Show-PickPage
         Write-Host ''
         Write-Host 'Type a REF number (or two, e.g. "1 3" = primary + secondary).'
         Write-Host 'Enter = next server | Backspace = previous | B = the 2 fastest | Esc or 0 = back'
@@ -550,7 +714,6 @@ function Invoke-SetDns {
         if ($choice -eq '0') { return }
 
         $servers = @()
-        $confirmed = $false
         if ($choice -like 'STEP:*') {
             $delta = [int]$choice.Substring(5)
             if ($delta -eq 0) { continue }
@@ -559,16 +722,7 @@ function Invoke-SetDns {
             for ($i = 0; $i -lt $n; $i++) { if ($cur.Count -and $script:Results[$i].Ip -eq $cur[0]) { $idx = $i; break } }
             if ($idx -ge 0) { $start = $idx } elseif ($delta -gt 0) { $start = -1 } else { $start = 0 }
             $pick = ((($start + $delta) % $n) + $n) % $n
-            $dir  = if ($delta -gt 0) { 1 } else { -1 }
-            # servers that don't answer DNS are skipped unless you type y
-            for ($t = 0; $t -lt $n; $t++) {
-                $r = $script:Results[$pick]
-                if ($null -ne $r.DnsAvg) { $servers = @($r.Ip); break }
-                $yn = Read-Host ('{0} answers ping but not DNS. y = set it anyway, Enter = skip to next' -f $r.Ip)
-                if ($yn -match '^[yY]') { $servers = @($r.Ip); break }
-                $pick = (($pick + $dir) % $n + $n) % $n
-            }
-            $confirmed = $true
+            $servers = @($script:Results[$pick].Ip)
         }
         elseif ($choice -eq 'BEST') { $servers = Get-Best2 }
         else {
@@ -579,17 +733,7 @@ function Invoke-SetDns {
             $servers = @($nums | ForEach-Object { $script:Results[[int]$_ - 1].Ip } | Select-Object -Unique)
         }
 
-        if (-not $servers.Count) {
-            if (-not $confirmed) { $script:Status = 'No server answered a DNS query.' }
-            continue
-        }
-
-        $warn = $false
-        foreach ($s in $servers) { foreach ($r in $script:Results) { if ($r.Ip -eq $s -and $null -eq $r.DnsAvg) { $warn = $true } } }
-        if ($warn -and -not $confirmed) {
-            $yn = Read-Host 'A selected server answers ping but did not answer a DNS query. y = set it anyway, Enter = cancel'
-            if ($yn -notmatch '^[yY]') { continue }
-        }
+        if (-not $servers.Count) { $script:Status = 'No server to set.'; continue }
         [void](Set-Dns $servers)
     }
 }
